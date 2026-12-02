@@ -11,6 +11,9 @@ AI Context: MAIN PYTHON INTERFACE
 import base64
 import json
 import copy
+import math
+import numbers
+import operator
 import numpy as np
 import re
 from typing import Optional, Dict, Any
@@ -1364,6 +1367,7 @@ class view:
         # same orient() asked for twice means fly there twice, so it is queued
         # and cleared on send rather than diffed.
         self._orient_request = None
+        self._view_request = None
 
 
     def _emit_to_output(self, html_content: str, payload_json: Optional[str] = None, update_last_add: bool = False,
@@ -1931,6 +1935,10 @@ class view:
             viewer_block = viewer_block or {}
             viewer_block["orient"] = self._orient_request
             self._orient_request = None
+        if self._view_request is not None:
+            viewer_block = viewer_block or {}
+            viewer_block["view"] = self._view_request
+            self._view_request = None
         plugin_block = self._plugin_delta()
         if plugin_block:
             viewer_block = viewer_block or {}
@@ -2138,6 +2146,11 @@ class view:
             self._orient_request = None
         else:
             self.config.pop("orient", None)
+        if self._view_request is not None:
+            self.config["view"] = copy.deepcopy(self._view_request)
+            self._view_request = None
+        else:
+            self.config.pop("view", None)
 
         # Setup viewer config - store per viewer to avoid global overwrites
         # Initialize the configs object if it doesn't exist
@@ -2521,6 +2534,7 @@ window.py2dmol_configs['{viewer_id}'] = {json.dumps(self.config)};
         self._plugins = {}
         self._sent_plugins = {}
         self._sent_plugin_sources = {}
+        self._view_request = None
         self._is_live = False
 
         # Reset incremental update tracking
@@ -3676,6 +3690,177 @@ window.py2dmol_configs['{viewer_id}'] = {json.dumps(self.config)};
         self._orient_request = req
         if self._is_live:
             self._send_incremental_update()
+
+    @staticmethod
+    def _coerce_finite_float(value):
+        if hasattr(value, "tolist") and callable(value.tolist) and getattr(value, "ndim", None) == 0:
+            value = value.tolist()
+        if isinstance(value, bool) or not isinstance(value, numbers.Real):
+            return None
+        try:
+            num = float(operator.index(value)) if isinstance(value, numbers.Integral) else float(value)
+        except (OverflowError, TypeError, ValueError):
+            return None
+        return num if math.isfinite(num) else None
+
+    @classmethod
+    def _is_finite_number(cls, value):
+        return cls._coerce_finite_float(value) is not None
+
+    @staticmethod
+    def _coerce_sequence(value):
+        if hasattr(value, "tolist") and callable(value.tolist):
+            value = value.tolist()
+        return value if isinstance(value, (list, tuple)) else None
+
+    @classmethod
+    def _validate_vector_field(cls, value, keys, field_name, positive_only=False):
+        if value is None:
+            return None
+        suffix = " > 0" if positive_only else ""
+        seq = cls._coerce_sequence(value)
+        if seq is not None:
+            if len(seq) != len(keys):
+                raise ValueError(
+                    f"set_view: {field_name} sequence must contain {len(keys)} finite numbers{suffix}"
+                )
+            nums = [cls._coerce_finite_float(v) for v in seq]
+            if any(v is None or (positive_only and v <= 0) for v in nums):
+                raise ValueError(
+                    f"set_view: {field_name} sequence must contain {len(keys)} finite numbers{suffix}"
+                )
+            return dict(zip(keys, nums))
+        if isinstance(value, dict):
+            if set(value.keys()) != set(keys):
+                raise ValueError(
+                    f"set_view: {field_name} dict must have finite numeric {', '.join(keys)}{suffix}"
+                )
+            nums = [cls._coerce_finite_float(value[k]) for k in keys]
+            if any(v is None or (positive_only and v <= 0) for v in nums):
+                raise ValueError(
+                    f"set_view: {field_name} dict must have finite numeric {', '.join(keys)}{suffix}"
+                )
+            return dict(zip(keys, nums))
+        shape_hint = ", ".join(keys)
+        raise TypeError(f"set_view: {field_name} must be None, [{shape_hint}], or {{{shape_hint}}}")
+
+    @classmethod
+    def _validate_view_payload(cls, raw):
+        if not isinstance(raw, dict):
+            raise TypeError(f"set_view: view must be a dict, got {type(raw).__name__}")
+        if not raw:
+            raise ValueError("set_view: at least one camera field is required")
+
+        allowed_keys = {
+            "rotation", "rotation_matrix", "zoom", "ortho", "perspective",
+            "focalLength", "focal_length", "center", "extent",
+            "extentAspect", "extent_aspect",
+        }
+        unknown = [k for k in raw if k not in allowed_keys]
+        if unknown:
+            raise ValueError(f"set_view: unknown camera field(s): {unknown}")
+        if "rotation" in raw and "rotation_matrix" in raw:
+            raise ValueError("set_view: pass 'rotation' or 'rotation_matrix', not both")
+        if "ortho" in raw and "perspective" in raw:
+            raise ValueError("set_view: pass 'ortho' or 'perspective', not both")
+        if "focalLength" in raw and "focal_length" in raw:
+            raise ValueError("set_view: pass 'focalLength' or 'focal_length', not both")
+        if "extentAspect" in raw and "extent_aspect" in raw:
+            raise ValueError("set_view: pass 'extentAspect' or 'extent_aspect', not both")
+
+        out = {}
+
+        if "rotation" in raw or "rotation_matrix" in raw:
+            rot = cls._coerce_sequence(raw.get("rotation", raw.get("rotation_matrix")))
+            if rot is None or len(rot) != 3:
+                raise ValueError("set_view: rotation must be a 3x3 numeric matrix")
+            mat = []
+            for row in rot:
+                row_seq = cls._coerce_sequence(row)
+                if row_seq is None or len(row_seq) != 3:
+                    raise ValueError("set_view: rotation must be a 3x3 numeric matrix")
+                nums = []
+                for v in row_seq:
+                    num = cls._coerce_finite_float(v)
+                    if num is None:
+                        raise ValueError("set_view: rotation entries must be finite numbers")
+                    nums.append(num)
+                mat.append(nums)
+            out["rotation"] = mat
+
+        if "zoom" in raw:
+            z = cls._coerce_finite_float(raw["zoom"])
+            if z is None or z <= 0:
+                raise ValueError("set_view: zoom must be a finite number > 0")
+            out["zoom"] = z
+
+        if "ortho" in raw:
+            o = cls._coerce_finite_float(raw["ortho"])
+            if o is None or o < 0.0 or o > 1.0:
+                raise ValueError("set_view: ortho must be a finite number between 0 and 1")
+            out["ortho"] = o
+        elif "perspective" in raw:
+            p = raw["perspective"]
+            if not isinstance(p, bool):
+                raise TypeError("set_view: perspective must be a bool")
+            out["ortho"] = 0.5 if p else 1.0
+
+        if "focalLength" in raw or "focal_length" in raw:
+            fl = cls._coerce_finite_float(raw.get("focalLength", raw.get("focal_length")))
+            if fl is None or fl <= 0:
+                raise ValueError("set_view: focalLength must be a finite number > 0")
+            out["focalLength"] = fl
+
+        if "center" in raw:
+            out["center"] = cls._validate_vector_field(raw["center"], ("x", "y", "z"), "center")
+
+        if "extent" in raw:
+            ext = raw["extent"]
+            if ext is None:
+                out["extent"] = None
+            else:
+                ext_f = cls._coerce_finite_float(ext)
+                if ext_f is None or ext_f <= 0:
+                    raise ValueError("set_view: extent must be None or a finite number > 0")
+                out["extent"] = ext_f
+
+        if "extentAspect" in raw or "extent_aspect" in raw:
+            asp = raw.get("extentAspect", raw.get("extent_aspect"))
+            out["extentAspect"] = cls._validate_vector_field(
+                asp, ("x", "y"), "extentAspect", positive_only=True
+            )
+
+        json.dumps(out, allow_nan=False)
+        return out
+
+    def set_view(self, view=None, **kwargs):
+        """
+        Set the camera view (rotation, zoom, ortho/perspective, center, extent).
+
+        Accepts a camera dict matching ``getView()`` (or keyword arguments) and
+        queues/sends it via the viewer command transport.
+
+        Args:
+            view (dict, optional): Camera view dict with keys from ``rotation``,
+                ``zoom``, ``ortho``, ``perspective``, ``focalLength``, ``center``,
+                ``extent``, ``extentAspect``.
+            **kwargs: Individual camera fields (merged over ``view`` if both given).
+
+        Returns:
+            view: self, so calls chain.
+        """
+        if view is not None:
+            if not isinstance(view, dict):
+                raise TypeError(f"set_view: view must be a dict or None, got {type(view).__name__}")
+            merged = dict(view)
+            merged.update(kwargs)
+        else:
+            merged = dict(kwargs)
+
+        self._view_request = self._validate_view_payload(merged)
+        if self._is_live:
+            self._send_incremental_update()
+        return self
 
     def set_frame_policy(self, policy, name=None):
         """

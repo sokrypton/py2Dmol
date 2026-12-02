@@ -617,6 +617,9 @@ function orientToBestView(renderer, options) {
         // Render once with final state
         // Render once with final state
         renderer.render('main.js: applyBestViewRotation');
+        if (!opts.silent && typeof renderer._emitViewChange === 'function') {
+            renderer._emitViewChange('orient');
+        }
         return;
     }
 
@@ -625,6 +628,7 @@ function orientToBestView(renderer, options) {
     rotationAnimation.api = { renderer };
     rotationAnimation.wholeScene = !selectedPositionIndices;
     rotationAnimation.baseHalf = !selectedPositionIndices ? baseHalf : null;
+    rotationAnimation.silent = !!(opts.silent || renderer._suppressViewChange);
     rotationAnimation.startMatrix = Rcur.map(row => [...row]);
     rotationAnimation.targetMatrix = Rtarget.map(row => [...row]);
     rotationAnimation.duration = duration;
@@ -799,11 +803,16 @@ function animateRotation(rotationAnimation) {
         renderer.lastShadowRotationMatrix = null;
         // Ensure all parameters are set before rendering
         renderer.render();
+        const wasSilent = !!rotationAnimation.silent;
         rotationAnimation.active = false;
+        rotationAnimation.silent = false;
         // Clear stored values
         rotationAnimation.startCenter = null;
         rotationAnimation.targetCenter = null;
         rotationAnimation.object = null;
+        if (!wasSilent && typeof renderer._emitViewChange === 'function') {
+            renderer._emitViewChange('orient');
+        }
 
         return;
     }
