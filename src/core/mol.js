@@ -1821,6 +1821,359 @@ function initializePy2DmolViewer(containerElement, viewerId) {
             };
 
             this.setupInteraction();
+
+            this._viewChangeListeners = new Set();
+            this._suppressViewChange = false;
+            this._viewSyncMessageHandler = null;
+            this._initViewSync();
+        }
+
+        /**
+         * Return a clean, JSON-serializable snapshot of the current camera view.
+         */
+        getView() {
+            const vs = this.viewerState || {};
+            const isFiniteNum = (v) => typeof v === 'number' && Number.isFinite(v);
+            const hasFiniteRotation = Array.isArray(vs.rotation) && vs.rotation.length === 3
+                && vs.rotation.every((row) => Array.isArray(row) && row.length === 3
+                    && isFiniteNum(row[0]) && isFiniteNum(row[1]) && isFiniteNum(row[2]));
+            const rot = hasFiniteRotation
+                ? this._deepCopyMatrix(vs.rotation)
+                : [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+            const zoom = (isFiniteNum(vs.zoom) && vs.zoom > 0) ? vs.zoom : 1.0;
+            const ortho = isFiniteNum(vs.ortho)
+                ? vs.ortho : this._orthoSetting();
+            const focalLength = isFiniteNum(vs.focalLength)
+                ? vs.focalLength : 200.0;
+            const center = (vs.center && isFiniteNum(vs.center.x)
+                && isFiniteNum(vs.center.y) && isFiniteNum(vs.center.z))
+                ? { x: vs.center.x, y: vs.center.y, z: vs.center.z }
+                : null;
+            const extent = (isFiniteNum(vs.extent) && vs.extent > 0)
+                ? vs.extent : null;
+            const extentAspect = (vs.extentAspect
+                && isFiniteNum(vs.extentAspect.x) && vs.extentAspect.x > 0
+                && isFiniteNum(vs.extentAspect.y) && vs.extentAspect.y > 0)
+                ? { x: vs.extentAspect.x, y: vs.extentAspect.y }
+                : null;
+            return {
+                rotation: rot,
+                zoom,
+                ortho,
+                focalLength,
+                center,
+                extent,
+                extentAspect,
+            };
+        }
+
+        /**
+         * Validate and apply a camera view snapshot.
+         * When opts.silent is truthy, suppresses onViewChange and postMessage emission.
+         */
+        setView(view, opts) {
+            if (!view || typeof view !== 'object' || Array.isArray(view)) {
+                return false;
+            }
+            const has = (k) => Object.prototype.hasOwnProperty.call(view, k);
+            const isFiniteNum = (v) => typeof v === 'number' && Number.isFinite(v);
+
+            const patch = {};
+            let hasAny = false;
+
+            const rotKey = has('rotation') ? 'rotation' : (has('rotation_matrix') ? 'rotation_matrix' : null);
+            if (rotKey !== null) {
+                const r = view[rotKey];
+                if (!Array.isArray(r) || r.length !== 3) return false;
+                const copy = [];
+                for (let i = 0; i < 3; i++) {
+                    const row = r[i];
+                    if (!Array.isArray(row) || row.length !== 3) return false;
+                    const rCopy = [];
+                    for (let j = 0; j < 3; j++) {
+                        if (!isFiniteNum(row[j]) || Math.abs(row[j]) > 1e6) return false;
+                        rCopy.push(row[j]);
+                    }
+                    copy.push(rCopy);
+                }
+                patch.rotation = copy;
+                hasAny = true;
+            }
+
+            if (has('zoom')) {
+                if (!isFiniteNum(view.zoom) || view.zoom <= 0) return false;
+                patch.zoom = Math.max(0.1, Math.min(5, view.zoom));
+                hasAny = true;
+            }
+
+            if (has('ortho')) {
+                if (!isFiniteNum(view.ortho) || view.ortho < 0 || view.ortho > 1) return false;
+                patch.ortho = view.ortho;
+                hasAny = true;
+            } else if (has('perspective')) {
+                if (typeof view.perspective !== 'boolean') return false;
+                patch.ortho = view.perspective ? 0.5 : 1.0;
+                hasAny = true;
+            }
+
+            const flKey = has('focalLength') ? 'focalLength' : (has('focal_length') ? 'focal_length' : null);
+            if (flKey !== null) {
+                if (!isFiniteNum(view[flKey]) || view[flKey] <= 0) return false;
+                patch.focalLength = view[flKey];
+                hasAny = true;
+            }
+
+            if (has('center')) {
+                const c = view.center;
+                if (c === null) {
+                    patch.center = null;
+                } else if (Array.isArray(c)) {
+                    if (c.length !== 3 || !isFiniteNum(c[0]) || !isFiniteNum(c[1]) || !isFiniteNum(c[2])) {
+                        return false;
+                    }
+                    patch.center = { x: c[0], y: c[1], z: c[2] };
+                } else if (c && typeof c === 'object') {
+                    if (!isFiniteNum(c.x) || !isFiniteNum(c.y) || !isFiniteNum(c.z)) {
+                        return false;
+                    }
+                    patch.center = { x: c.x, y: c.y, z: c.z };
+                } else {
+                    return false;
+                }
+                hasAny = true;
+            }
+
+            if (has('extent')) {
+                const ext = view.extent;
+                if (ext === null) {
+                    patch.extent = null;
+                } else if (isFiniteNum(ext) && ext > 0) {
+                    patch.extent = ext;
+                } else {
+                    return false;
+                }
+                hasAny = true;
+            }
+
+            const aspKey = has('extentAspect') ? 'extentAspect' : (has('extent_aspect') ? 'extent_aspect' : null);
+            if (aspKey !== null) {
+                const a = view[aspKey];
+                if (a === null) {
+                    patch.extentAspect = null;
+                } else if (Array.isArray(a)) {
+                    if (a.length !== 2 || !isFiniteNum(a[0]) || !isFiniteNum(a[1]) || a[0] <= 0 || a[1] <= 0) {
+                        return false;
+                    }
+                    patch.extentAspect = { x: a[0], y: a[1] };
+                } else if (a && typeof a === 'object') {
+                    if (!isFiniteNum(a.x) || !isFiniteNum(a.y) || a.x <= 0 || a.y <= 0) {
+                        return false;
+                    }
+                    patch.extentAspect = { x: a.x, y: a.y };
+                } else {
+                    return false;
+                }
+                hasAny = true;
+            }
+
+            if (!hasAny) return false;
+
+            if (this._orientAnim) this._orientAnim.active = false;
+            this.isOrientAnimating = false;
+            this._focusAnim = null;
+            this.spinVelocityX = 0;
+            this.spinVelocityY = 0;
+
+            if (!this.viewerState) this.viewerState = {};
+
+            if ('rotation' in patch) {
+                this.viewerState.rotation = patch.rotation;
+                this._invalidateShadowCache();
+                this.lastShadowRotationMatrix = null;
+            }
+            if ('zoom' in patch) {
+                this.viewerState.zoom = patch.zoom;
+            }
+            if ('ortho' in patch) {
+                this.viewerState.ortho = patch.ortho;
+                if (!('focalLength' in patch)) {
+                    this.viewerState.focalLength = focalLengthFor(this.drawnStats(), patch.ortho);
+                }
+                if (this.orthoSlider) {
+                    this.orthoSlider.value = String(patch.ortho);
+                }
+            }
+            if ('focalLength' in patch) {
+                this.viewerState.focalLength = patch.focalLength;
+            }
+            if ('center' in patch) {
+                this.viewerState.center = patch.center;
+            }
+            if ('extent' in patch) {
+                this.viewerState.extent = patch.extent;
+                if (!('extentAspect' in patch)) {
+                    this.viewerState.extentAspect = null;
+                }
+            }
+            if ('extentAspect' in patch) {
+                this.viewerState.extentAspect = patch.extentAspect;
+            }
+
+            this._invalidateScreenProjection();
+            if (this.ctx) {
+                this.render('setView');
+            }
+
+            if (!(opts && opts.silent)) {
+                this._emitViewChange('setView');
+            }
+            return true;
+        }
+
+        /**
+         * Register a listener notified with a view snapshot on camera changes.
+         * Returns an unsubscribe function.
+         */
+        onViewChange(fn) {
+            if (typeof fn !== 'function') {
+                throw new TypeError('onViewChange: listener must be a function');
+            }
+            this._viewChangeListeners.add(fn);
+            return () => {
+                this._viewChangeListeners.delete(fn);
+            };
+        }
+
+        _emitViewChange(source = 'interactive') {
+            if (this._suppressViewChange) return;
+            const snapshot = this.getView();
+            const vid = this.viewerId || (this.config && this.config.viewer_id) || null;
+            if (this._viewChangeListeners && this._viewChangeListeners.size > 0) {
+                const info = { source, viewerId: vid };
+                for (const fn of [...this._viewChangeListeners]) {
+                    try {
+                        fn(this.getView(), info);
+                    } catch (err) {
+                        console.error('py2Dmol onViewChange listener error:', err);
+                    }
+                }
+            }
+            this._postViewChangeToParent(snapshot);
+        }
+
+        _dispatchSilentOrthoInput() {
+            if (!this.orthoSlider) return;
+            const prev = this._suppressViewChange;
+            this._suppressViewChange = true;
+            try {
+                this.orthoSlider.dispatchEvent(new Event('input'));
+            } finally {
+                this._suppressViewChange = prev;
+            }
+        }
+
+        _viewSyncTargetOrigin() {
+            const cfg = this.config || {};
+            const vs = (cfg.viewSync && typeof cfg.viewSync === 'object') ? cfg.viewSync : null;
+            if (vs && typeof vs.targetOrigin === 'string' && vs.targetOrigin) return vs.targetOrigin;
+            if (vs && typeof vs.origin === 'string' && vs.origin) return vs.origin;
+            if (typeof cfg.syncOrigin === 'string' && cfg.syncOrigin) return cfg.syncOrigin;
+            return '*';
+        }
+
+        _viewSyncAllowedOrigins() {
+            const cfg = this.config || {};
+            const vs = (cfg.viewSync && typeof cfg.viewSync === 'object') ? cfg.viewSync : null;
+            const list = [];
+            if (vs) {
+                if (typeof vs.origin === 'string' && vs.origin) list.push(vs.origin);
+                if (Array.isArray(vs.allowedOrigins)) {
+                    for (const o of vs.allowedOrigins) {
+                        if (typeof o === 'string' && o) list.push(o);
+                    }
+                } else if (typeof vs.allowedOrigins === 'string' && vs.allowedOrigins) {
+                    list.push(vs.allowedOrigins);
+                }
+            }
+            if (typeof cfg.syncOrigin === 'string' && cfg.syncOrigin) list.push(cfg.syncOrigin);
+            return list.length ? new Set(list) : null;
+        }
+
+        _postViewChangeToParent(view) {
+            if (typeof window === 'undefined') return;
+            try {
+                const parentWin = window.parent;
+                if (!parentWin || parentWin === window || typeof parentWin.postMessage !== 'function') {
+                    return;
+                }
+                const vid = this.viewerId || (this.config && this.config.viewer_id) || null;
+                parentWin.postMessage({
+                    type: 'py2dmol:viewChange',
+                    viewerId: vid,
+                    view,
+                }, this._viewSyncTargetOrigin());
+            } catch (_) {
+                // Ignore cross-origin postMessage access errors
+            }
+        }
+
+        _handleViewSyncMessage(event) {
+            if (!event || typeof event !== 'object') return;
+            const allowed = this._viewSyncAllowedOrigins();
+            if (allowed && !allowed.has('*')) {
+                if (typeof event.origin !== 'string' || !allowed.has(event.origin)) {
+                    return;
+                }
+            }
+            const vsCfg = (this.config && this.config.viewSync && typeof this.config.viewSync === 'object')
+                ? this.config.viewSync : null;
+            const requireParent = !(vsCfg && vsCfg.requireParent === false);
+            let parentWin = null;
+            let inIframe = false;
+            try {
+                parentWin = window.parent;
+                inIframe = !!(parentWin && parentWin !== window);
+            } catch (_) {
+                return;
+            }
+            if (inIframe) {
+                if (requireParent && event.source !== parentWin) {
+                    return;
+                }
+            } else if (!allowed) {
+                let selfOrigin = null;
+                try {
+                    selfOrigin = window.location && window.location.origin;
+                } catch (_) {
+                    selfOrigin = null;
+                }
+                const sameOrigin = typeof selfOrigin === 'string' && selfOrigin
+                    && selfOrigin !== 'null' && event.origin === selfOrigin;
+                const isSelfSource = event.source === window;
+                if (!sameOrigin && !isSelfSource) {
+                    return;
+                }
+            }
+            const msg = event.data;
+            if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+            if (msg.type !== 'py2dmol:setView') return;
+            const myId = this.viewerId || (this.config && this.config.viewer_id) || null;
+            if (msg.viewerId !== undefined && msg.viewerId !== null) {
+                if (typeof msg.viewerId !== 'string' || !myId || msg.viewerId !== myId) {
+                    return;
+                }
+            }
+            if (!msg.view || typeof msg.view !== 'object' || Array.isArray(msg.view)) return;
+            this.setView(msg.view, { silent: true });
+        }
+
+        _initViewSync() {
+            if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+            if (this._viewSyncMessageHandler) return;
+            this._viewSyncMessageHandler = (event) => {
+                this._handleViewSyncMessage(event);
+            };
+            window.addEventListener('message', this._viewSyncMessageHandler);
         }
 
         setClearColor(isTransparent) {
@@ -2376,6 +2729,7 @@ function initializePy2DmolViewer(containerElement, viewerId) {
                         this.spinVelocityX = 0;
                         this.spinVelocityY = 0;
                         this.render();
+                        this._emitViewChange('pan');
                         return;
                     }
 
@@ -2411,6 +2765,7 @@ function initializePy2DmolViewer(containerElement, viewerId) {
                     this.lastDragTime = now;
 
                     this.render();
+                    this._emitViewChange('rotate');
                 };
 
                 const handleUp = () => {
@@ -2539,6 +2894,7 @@ function initializePy2DmolViewer(containerElement, viewerId) {
                     this._zoomRaf = requestAnimationFrame(() => {
                         this._zoomRaf = null;
                         this.render();
+                        this._emitViewChange('zoom');
                     });
                 }
                 // Clear zoom flag after a short delay to allow render to complete
@@ -2609,6 +2965,7 @@ function initializePy2DmolViewer(containerElement, viewerId) {
                     this.lastDragTime = now;
 
                     this.render();
+                    this._emitViewChange('rotate');
                 } else if (e.touches.length === 2) {
                     // Zoom/Pinch
                     if (this.initialPinchDistance <= 0) return; // Not initialized
@@ -2620,6 +2977,7 @@ function initializePy2DmolViewer(containerElement, viewerId) {
                     this.viewerState.zoom *= scale;
                     this.viewerState.zoom = Math.max(0.1, Math.min(5, this.viewerState.zoom));
                     this.render();
+                    this._emitViewChange('zoom');
 
                     // Reset for next move event
                     this.initialPinchDistance = currentPinchDistance;
@@ -2947,6 +3305,7 @@ function initializePy2DmolViewer(containerElement, viewerId) {
                     if (!this.isPlaying) {
                         this.render('orthoSlider');
                     }
+                    this._emitViewChange('ortho');
                 });
             }
 
@@ -4074,9 +4433,7 @@ function initializePy2DmolViewer(containerElement, viewerId) {
             // viewer state - a saved 200 belongs to whatever object saved it.
             // Re-run the control, which is the one thing that knows how to turn
             // an ortho value into a focal length for the object now in view.
-            if (this.orthoSlider) {
-                this.orthoSlider.dispatchEvent(new Event('input'));
-            }
+            this._dispatchSilentOrthoInput();
 
             // ...AND THE CAPTURE PANEL, if it is open. A different object has a
             // different answer to "is there a trajectory to record": switching
@@ -4413,8 +4770,8 @@ function initializePy2DmolViewer(containerElement, viewerId) {
             // 1.0 never reached the renderer for the first object loaded: the
             // slider showed perspective while the view stayed flat.
             // Skip during batch loading to avoid unnecessary renders.
-            if (object.frames.length === 1 && this.orthoSlider && !this._batchLoading) {
-                this.orthoSlider.dispatchEvent(new Event('input'));
+            if (object.frames.length === 1 && !this._batchLoading) {
+                this._dispatchSilentOrthoInput();
             }
 
             // If in overlay mode, re-merge to include the new frame
@@ -14242,6 +14599,7 @@ function initializePy2DmolViewer(containerElement, viewerId) {
         // Main animation loop
         animate() {
             let needsRender = false;
+            let inertiaMoved = false;
 
             // 1. Handle inertia/spin - disabled during recording, large molecules, or active drag
             if (!this.isRecording && !this.isDragging) {
@@ -14261,6 +14619,7 @@ function initializePy2DmolViewer(containerElement, viewerId) {
                         this.viewerState.rotation = multiplyMatrices(rot, this.viewerState.rotation);
                         this.spinVelocityX *= 0.95; // Damping
                         needsRender = true;
+                        inertiaMoved = true;
                     } else {
                         this.spinVelocityX = 0;
                     }
@@ -14270,6 +14629,7 @@ function initializePy2DmolViewer(containerElement, viewerId) {
                         this.viewerState.rotation = multiplyMatrices(rot, this.viewerState.rotation);
                         this.spinVelocityY *= 0.95; // Damping
                         needsRender = true;
+                        inertiaMoved = true;
                     } else {
                         this.spinVelocityY = 0;
                     }
@@ -14353,6 +14713,9 @@ function initializePy2DmolViewer(containerElement, viewerId) {
                     this.render('animate loop');
                     if (previousFrame !== currentFrame) {
                         this.lastRenderedFrame = currentFrame;
+                    }
+                    if (inertiaMoved) {
+                        this._emitViewChange('inertia');
                     }
                 }
             }

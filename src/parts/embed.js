@@ -846,7 +846,7 @@ function loadFrames(renderer, frames, name, orient) {
     // something that opens mid-flight reads as a bug rather than a flourish.
     if (orient !== false && window.py2dmolOrient) {
         window.py2dmolOrient.orientToBestView(
-            renderer, { animate: false, name: on, keepSpin: true });
+            renderer, { animate: false, name: on, keepSpin: true, silent: true });
         // ...AND THE CAMERA NOW ACCOUNTS FOR THIS OBJECT AND NOTHING ELSE.
         //
         // _framedObjects is the renderer's record of what the current framing

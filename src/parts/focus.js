@@ -94,7 +94,7 @@
          * pressed the button re-marks residues they have since moved on from.
          * Leaving the mode restores it, because then it is theirs again.
          */
-        _focusRestore(snap, animate, withSelection) {
+        _focusRestore(snap, animate, withSelection, opts) {
             if (!snap) return false;
             for (const [name, set] of snap.sidechains) {
                 const obj = this.objectsData[name];
@@ -159,7 +159,7 @@
             }
             this.focusMoveTo({
                 center: where, extent: want, extentAspect: aspect,
-            }, animate !== false);
+            }, animate !== false, opts);
             // ...and the extent goes back to EXACTLY what was there, null
             // included: the tween needs a number to move to, and null means
             // "the object's own", which is not the same thing.
@@ -626,7 +626,7 @@
                 // then handed the viewer an aspect a fifth looser than an
                 // orient's, and moving between them stepped.
                 extentAspect: { x: hx / extent, y: hy / extent },
-            }, !(opts && opts.animate === false));
+            }, !(opts && opts.animate === false), opts);
             return true;
         },
 
@@ -643,7 +643,13 @@
          * The centre may be null (the object's own centre), so the start is
          * read from where the camera actually is.
          */
-        focusMoveTo(target, animate) {
+        focusMoveTo(target, animate, opts) {
+            const shouldAnimate = (animate && typeof animate === 'object')
+                ? animate.animate !== false
+                : !!animate;
+            const silent = !!(opts && opts.silent)
+                || !!(animate && typeof animate === 'object' && animate.silent)
+                || !!this._suppressViewChange;
             const st = this.viewerState;
             const from = {
                 center: st.center ? Object.assign({}, st.center)
@@ -660,13 +666,16 @@
                 setViewSpan(st, halfSpanOf(e, a));
                 this._invalidateScreenProjection();
             };
-            if (!animate || !from.center || !(from.extent > 0)
+            if (!shouldAnimate || !from.center || !(from.extent > 0)
                 || typeof requestAnimationFrame !== 'function') {
                 apply(target.center, target.extent, target.extentAspect);
+                if (!silent && typeof this._emitViewChange === 'function' && !this._suppressViewChange) {
+                    this._emitViewChange('focus');
+                }
                 return;
             }
             const DURATION_MS = 320;
-            const anim = { t0: null };
+            const anim = { t0: null, silent };
             this._focusAnim = anim;
             const lerp = (a, b, t) => a + (b - a) * t;
             // ...absent means isotropic, which is what {1, 1} is - so a null
@@ -706,7 +715,12 @@
                     lerpAspect(from.extentAspect, target.extentAspect, e));
                 this.render('focusMove');
                 if (t < 1) requestAnimationFrame(step);
-                else if (this._focusAnim === anim) this._focusAnim = null;
+                else if (this._focusAnim === anim) {
+                    this._focusAnim = null;
+                    if (!anim.silent && typeof this._emitViewChange === 'function' && !this._suppressViewChange) {
+                        this._emitViewChange('focus');
+                    }
+                }
             };
             requestAnimationFrame(step);
         },
@@ -723,7 +737,7 @@
          * the camera and the selection. Restoring is why _focusPrev is written
          * once and not on every focus.
          */
-        clearFocus(animate) {
+        clearFocus(animate, opts) {
             // INSIDE THE MODE this is the way BACK OUT of one focus, not the
             // way out of the mode: a click on the background zooms out and
             // leaves the reader still in focus, ready for the next click. So
@@ -736,7 +750,11 @@
             // Inside the mode the selection goes EMPTY rather than back to
             // what the reader had before they entered; outside it, clearFocus
             // is the undo of one focusOn and puts back what that focus found.
-            return this._focusRestore(snap, animate !== false, !inMode);
+            const anim = (animate && typeof animate === 'object')
+                ? animate.animate !== false
+                : animate !== false;
+            const o = (animate && typeof animate === 'object') ? animate : opts;
+            return this._focusRestore(snap, anim, !inMode, o);
         },
     },
 });
